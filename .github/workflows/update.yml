@@ -1,1 +1,106 @@
+# Fetches headlines and subway alerts, then publishes the page.
+# Lives at .github/workflows/update.yml
+name: Update homepage
 
+on:
+  schedule:
+    - cron: "7,37 * * * *"     # twice an hour; GitHub often runs these late
+  push:
+    branches: [main]
+  workflow_dispatch:           # adds a "Run workflow" button
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch headlines and alerts
+        run: |
+          mkdir -p site
+          cp index.html site/
+          cat > /tmp/fetch.py <<'PY'
+          import json, re, time, html, difflib, urllib.request
+          import xml.etree.ElementTree as ET
+
+          # Each section tries its sources in order and uses the first that works.
+          SECTIONS = [
+              ("en", [("ABC7 NEW YORK", "https://abc7ny.com/feed/"),
+                      ("NBC NEW YORK", "https://www.nbcnewyork.com/?rss=y")]),
+              ("en", [("MARKETS (CNBC)", "https://www.cnbc.com/id/10000664/device/rss/rss.html"),
+                      ("MARKETS (FT)", "https://www.ft.com/markets?format=rss")]),
+              ("en", [("FINANCIAL TIMES", "https://www.ft.com/?format=rss")]),
+              ("fr", [("LE MONDE", "https://www.lemonde.fr/rss/une.xml")]),
+              ("hr", [("VEČERNJI LIST", "https://www.vecernji.hr/feeds/latest"),
+                      ("INDEX.HR", "https://www.index.hr/rss")]),
+          ]
+          HEADLINES = 3
+          ROUTES = {"N", "W", "4", "5"}
+          ALERTS = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts.json"
+
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "personal-homepage/1.0"})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return r.read()
+
+          def headlines(url):
+              out = []
+              for item in ET.fromstring(get(url)).iter("item"):
+                  title = html.unescape(re.sub(r"<[^>]+>", "", item.findtext("title") or ""))
+                  title = " ".join(title.split())
+                  link = (item.findtext("link") or "").strip()
+                  if not title or not link.startswith(("https://", "http://")):
+                      continue
+                  # Skip repeats of the same story
+                  if any(link == o["url"] or difflib.SequenceMatcher(None, title.lower(), o["title"].lower()).ratio() > 0.7 for o in out):
+                      continue
+                  out.append({"title": title, "url": link})
+                  if len(out) == HEADLINES:
+                      break
+              if not out:
+                  raise ValueError("no headlines in feed")
+              return out
+
+          news = []
+          for lang, sources in SECTIONS:
+              for name, url in sources:
+                  try:
+                      news.append({"name": name, "lang": lang, "items": headlines(url)})
+                      print("OK    ", name)
+                      break
+                  except Exception as e:
+                      print("FAILED", name, "-", e)
+              else:
+                  news.append({"name": sources[0][0], "lang": lang, "items": []})
+
+          alerts = None
+          try:
+              feed = json.loads(get(ALERTS))
+              alerts = {"entity": [e for e in feed["entity"] if any(
+                  i.get("route_id") in ROUTES for i in e.get("alert", {}).get("informed_entity", []))]}
+              print("OK     MTA,", len(alerts["entity"]), "alerts on file for", sorted(ROUTES))
+          except Exception as e:
+              print("FAILED MTA -", e)
+
+          with open("site/data.json", "w", encoding="utf-8") as f:
+              json.dump({"updated": int(time.time()), "news": news, "alerts": alerts}, f, ensure_ascii=False)
+          PY
+          python3 /tmp/fetch.py
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
