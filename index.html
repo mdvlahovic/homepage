@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Homepage</title>
+<style>
+  :root { --bg:#050a06; --fg:#6df08c; --dim:#43a35b; --hot:#ffc14d; }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; min-height:100vh; background:var(--bg); color:var(--fg);
+    font:16px/1.5 ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    text-shadow:0 0 6px rgba(109,240,140,.35);
+  }
+  body::after { /* scanlines */
+    content:""; position:fixed; inset:0; pointer-events:none;
+    background:repeating-linear-gradient(transparent 0 2px, rgba(0,0,0,.2) 2px 3px);
+  }
+  main { max-width:44rem; margin:0 auto; padding:20px 16px 48px; }
+  h1, h2 { font-size:1em; margin:0; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 2ch; }
+  h2 { margin-top:28px; padding-bottom:2px; border-bottom:1px dashed var(--dim); }
+  p { margin:8px 0 0; }
+  .dim { color:var(--dim); }
+  .hot { color:var(--hot); text-shadow:0 0 6px rgba(255,193,77,.35); }
+  dl { margin:8px 0 0; display:grid; grid-template-columns:7ch 1fr; gap:2px 1ch; }
+  dl.wide { grid-template-columns:10ch 1fr; }
+  dt { color:var(--dim); }
+  dd { margin:0; }
+  ul { list-style:none; margin:4px 0 0; padding:0; }
+  li { padding:4px 0 4px 2ch; text-indent:-2ch; }
+  li::before { content:"> "; color:var(--dim); }
+  h3 { font-size:1em; margin:14px 0 0; font-weight:normal; color:var(--dim); }
+  a { color:inherit; text-underline-offset:3px; }
+  a:focus-visible { outline:2px solid var(--hot); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1 id="date"></h1><span id="time"></span></header>
+
+  <h2>WEATHER / MANHATTAN</h2>
+  <div id="alerts"><p class="dim">CHECKING STORM WARNINGS...</p></div>
+  <dl id="wx"></dl>
+  <div id="noaa"></div>
+
+  <h2>COMMUTE</h2>
+  <dl id="commute" class="wide"></dl>
+
+  <h2>TRAINS</h2>
+  <dl id="trains"></dl>
+  <p class="dim" id="trainsnote"></p>
+
+  <h2>NEWS</h2>
+  <div id="news"></div>
+  <p class="dim" id="newsnote"></p>
+
+  <p class="dim" id="updated" style="margin-top:28px"></p>
+</main>
+
+<script>
+// ---------------- SETTINGS: safe to edit ----------------
+const CITY    = "40.7831,-73.9712";    // Manhattan: forecast, rain, storm warnings
+const HARBOR  = "40.6570,-74.0650";    // Robbins Reef: wind forecast
+const STATION = "ROBN4";               // Robbins Reef: measured wind
+const COMMUTES = [                     // New York time, 24-hour clock, weekdays only
+  { label: "7-9AM", from: 7,  to: 9 },
+  { label: "3-7PM", from: 15, to: 19 }
+];
+const AMBER_GUST = 25;                 // knots
+const REFRESH_MINUTES = 15;
+
+const LINES = [                        // label on the page, MTA route names
+  { label: "N/W", routes: ["N", "W"] },
+  { label: "4/5", routes: ["4", "5"] }
+];
+const OLD_TRAIN_MINUTES = 60;          // past this, saved train info is not shown
+
+// ---------------- HELPERS ----------------
+const $ = id => document.getElementById(id);
+const HOUR = 3600e3, NY = "America/New_York";
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;     // textContent keeps outside text from running as code
+  if (cls) e.className = cls;
+  return e;
+}
+const row = (k, v, cls) => [el("dt", k), el("dd", v, cls)];
+const fmt = (d, o) => d.toLocaleString("en-US", { timeZone: NY, ...o }).toUpperCase();
+const knots = kmh => Math.round(kmh / 1.852);
+const compass = deg => ["N","NE","E","SE","S","SW","W","NW"][Math.round(deg / 45) % 8];
+
+function nyParts(d) {
+  const p = {};
+  new Intl.DateTimeFormat("en-US", { timeZone: NY, hourCycle: "h23", year: "numeric", month: "numeric",
+    day: "numeric", hour: "numeric", minute: "numeric" }).formatToParts(d).forEach(x => p[x.type] = +x.value);
+  return p;
+}
+// The moment when New York clocks read the given date and hour
+function nyTime(y, m, d, h) {
+  const want = Date.UTC(y, m - 1, d, h);
+  let t = want;
+  for (let i = 0; i < 2; i++) {
+    const p = nyParts(new Date(t));
+    t += want - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute);
+  }
+  return new Date(t);
+}
+// Next weekday commute that has not ended yet
+function nextCommute(c, now) {
+  const p = nyParts(now);
+  for (let i = 0; i < 7; i++) {
+    const day = new Date(Date.UTC(p.year, p.month - 1, p.day + i));
+    if (day.getUTCDay() % 6 === 0) continue;
+    const at = h => nyTime(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), h);
+    const end = at(c.to);
+    if (end > now) return { label: c.label, start: at(c.from), end };
+  }
+}
+// NOAA grid values come as "start/duration". Return those overlapping a window,
+// with the share of each block that falls inside it.
+function during(layer, start, end) {
+  const out = [];
+  for (const { validTime, value } of (layer && layer.values) || []) {
+    if (value == null) continue;
+    const [iso, dur] = validTime.split("/");
+    const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?)?/.exec(dur) || [];
+    const a = +new Date(iso), len = ((+m[1] || 0) * 24 + (+m[2] || 0)) * HOUR;
+    const overlap = Math.min(a + len, +end) - Math.max(a, +start);
+    if (len && overlap > 0) out.push({ value, share: overlap / len });
+  }
+  return out;
+}
+const values = (l, a, b) => during(l, a, b).map(x => x.value);
+const peak = a => a.length ? Math.max(...a) : null;
+const inches = (l, a, b) => {
+  const v = during(l, a, b);
+  return v.length ? v.reduce((t, x) => t + x.value * x.share, 0) / 25.4 : null;
+};
+
+async function getJSON(url) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000), cache: "no-cache" });
+      if (!r.ok) throw new Error(r.status);
+      return await r.json();
+    } catch (e) {
+      if (attempt) throw e;                   // NOAA hiccups now and then: try twice
+      await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+}
+const API = "https://api.weather.gov/";
+
+// ---------------- WEATHER ----------------
+// Rain or snow in plain words for a window of time
+function wet(grid, start, end) {
+  const chance = peak(values(grid.probabilityOfPrecipitation, start, end));
+  const amount = inches(grid.quantitativePrecipitation, start, end);
+  if (chance == null && amount == null) return { text: "RAIN: NO DATA", rough: false };
+  if ((chance || 0) < 15 && (amount || 0) < 0.01) return { text: "DRY", rough: false };
+  const kinds = values(grid.weather, start, end).flat().filter(w => w && w.weather);
+  const has = k => kinds.some(w => w.weather.includes(k));
+  const rate = (amount || 0) / ((end - start) / HOUR);
+  const heavy = rate >= 0.10 || kinds.some(w => w.intensity === "heavy");
+  const icy = has("freezing") || has("sleet"), snow = has("snow"), storm = has("thunder");
+  let word = heavy ? "HEAVY RAIN" : amount == null ? "RAIN, AMOUNT UNKNOWN" : rate >= 0.04 ? "STEADY RAIN" : rate >= 0.01 ? "LIGHT RAIN" : "DRIZZLE OR LESS";
+  if (storm) word = heavy ? "THUNDERSTORMS, HEAVY RAIN" : "THUNDERSTORMS";
+  if (snow)  word = has("rain") ? "SNOW AND RAIN" : "SNOW";
+  if (icy)   word = "ICE OR SLEET";
+  const text = word + (chance != null ? ` ${chance}%` : "") + (amount >= 0.01 ? `, ${amount.toFixed(2)} IN` : "");
+  return { text, rough: (chance == null || chance >= 40) && (heavy || icy || snow || storm) };
+}
+
+async function loadAlerts() {
+  const box = $("alerts");
+  try {
+    const list = (await getJSON(API + "alerts/active?point=" + CITY)).features.map(f => f.properties);
+    box.replaceChildren(...(list.length ? list.map(a => {
+      const until = a.ends || a.expires;
+      return el("p", "! " + a.event.toUpperCase() + (until ? " UNTIL " + fmt(new Date(until), { weekday: "short", hour: "numeric" }) : ""), "hot");
+    }) : [el("p", "NO WEATHER WARNINGS")]));
+  } catch { box.replaceChildren(el("p", "STORM WARNINGS UNAVAILABLE - CHECK WEATHER.GOV", "hot")); }
+}
+
+async function loadWeather() {
+  const grid = async point => {
+    const links = (await getJSON(API + "points/" + point)).properties;
+    return { links, data: (await getJSON(links.forecastGridData)).properties };
+  };
+  const cityP = grid(CITY), harborP = grid(HARBOR);
+  const textP = cityP.then(c => getJSON(c.links.forecast)).then(f => f.properties.periods);
+  const nowP = getJSON(API + "stations/" + STATION + "/observations/latest").then(o => o.properties);
+  const [city, harbor, text, obs] = (await Promise.allSettled([cityP, harborP, textP, nowP])).map(r => r.value);
+  const now = new Date(), day = new Date(+now + 24 * HOUR), out = [];
+
+  // Temperature
+  if (text) {
+    const hi = text.find(p => p.isDaytime), lo = text.find(p => !p.isDaytime);
+    out.push(...row("TEMP", [hi && `HIGH ${hi.temperature}F ${hi.name}`, lo && `LOW ${lo.temperature}F ${lo.name}`]
+      .filter(Boolean).join(" / ").toUpperCase()));
+  } else out.push(...row("TEMP", "UNAVAILABLE", "dim"));
+
+  // Wind, next 24 hours, Robbins Reef
+  const w = harbor ? values(harbor.data.windSpeed, now, day) : [];
+  const g = harbor ? peak(values(harbor.data.windGust, now, day)) : null;
+  if (w.length) {
+    out.push(...row("WIND", `LOW ${knots(Math.min(...w))} / HIGH ${knots(peak(w))} KT` + (g != null ? `, GUSTS ${knots(g)}` : ""),
+      knots(g || 0) >= AMBER_GUST ? "hot" : ""));
+  } else out.push(...row("WIND", "UNAVAILABLE", "dim"));
+  const speed = obs && obs.windSpeed && obs.windSpeed.value;
+  if (speed != null && now - new Date(obs.timestamp) < 2 * HOUR) {
+    const dir = obs.windDirection && obs.windDirection.value;
+    out.push(...row("", `${dir != null ? compass(dir) + " " : ""}${knots(speed)} KT AT ROBBINS REEF, ${fmt(new Date(obs.timestamp), { hour: "numeric", minute: "2-digit" })}`, "dim"));
+  } else {
+    const dd = el("dd", null, "dim"), a = el("a", "ROBBINS REEF READING");
+    a.href = "https://www.ndbc.noaa.gov/station_page.php?station=" + STATION.toLowerCase();
+    dd.append(a); out.push(el("dt", ""), dd);
+  }
+
+  // Rain, next 24 hours
+  const rain = city ? inches(city.data.quantitativePrecipitation, now, day) : null;
+  out.push(...(rain != null ? row("RAIN", `${rain.toFixed(2)} IN IN THE NEXT 24 HRS`) : row("RAIN", "UNAVAILABLE", "dim")));
+  $("wx").replaceChildren(...out);
+
+  // NOAA's own words
+  $("noaa").replaceChildren(...(text ? text.slice(0, 2).map(p => {
+    const e = el("p"); e.append(el("span", p.name.toUpperCase() + ": ", "dim"), p.detailedForecast); return e;
+  }) : [el("p", "NOAA FORECAST UNAVAILABLE", "dim")]));
+
+  // Commutes: rain for Manhattan, wind for the harbor
+  $("commute").replaceChildren(...COMMUTES.map(c => nextCommute(c, now)).sort((a, b) => a.start - b.start).flatMap(c => {
+    const from = new Date(Math.max(c.start, now));      // already under way: only what is left
+    const r = city ? wet(city.data, from, c.end) : { text: "RAIN: NO DATA", rough: false };
+    const ws = harbor ? peak(values(harbor.data.windSpeed, from, c.end)) : null;
+    const gs = harbor ? peak(values(harbor.data.windGust, from, c.end)) : null;
+    const wd = harbor ? values(harbor.data.windDirection, from, c.end)[0] : null;
+    const wind = ws == null ? "WIND: NO DATA" : `WIND ${wd != null ? compass(wd) + " " : ""}${knots(ws)} KT` + (gs != null ? `, GUSTS ${knots(gs)}` : "");
+    const windy = knots(Math.max(ws || 0, gs || 0)) >= AMBER_GUST;
+    return row(fmt(c.start, { weekday: "short" }) + " " + c.label, r.text + " / " + wind, r.rough || windy ? "hot" : "");
+  }));
+  $("updated").textContent = "CHECKED " + fmt(now, { hour: "numeric", minute: "2-digit" }) + ". WEATHER: NOAA.";
+}
+
+// ---------------- TRAINS ----------------
+const MTA = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts.json";
+
+// Alerts in effect now for some routes, worst first (the method the MTA describes)
+function activeAlerts(feed, routes, now) {
+  const t = now / 1000, found = [];
+  for (const { alert } of feed.entity) {
+    const info = alert && alert["transit_realtime.mercury_alert"];
+    if (!info || info.display_before_active == null || /station notice|extra service/i.test(info.alert_type)) continue;
+    const lead = info.display_before_active;
+    if (!(alert.active_period || []).some(p => (p.start || 0) - lead <= t && t <= (p.end || Infinity))) continue;
+    const mine = (alert.informed_entity || []).filter(i => routes.includes(i.route_id));
+    if (!mine.length) continue;
+    const rank = Math.max(...mine.map(i => +(((i["transit_realtime.mercury_entity_selector"] || {}).sort_order || "").split(":").pop()) || 0));
+    const words = ((alert.header_text || {}).translation || []).find(x => x.language === "en");
+    found.push({ rank, type: info.alert_type, on: [...new Set(mine.map(i => i.route_id))].sort().join("/"),
+                 text: words ? words.text.replace(/\s+/g, " ").trim() : "" });
+  }
+  return found.sort((a, b) => b.rank - a.rank);
+}
+
+function showTrains(feed, when) {
+  const link = el("a", "MTA STATUS PAGE"); link.href = "https://www.mta.info/";
+  if (!feed) {
+    $("trains").replaceChildren(...LINES.flatMap(l => row(l.label, "STATUS UNAVAILABLE", "hot")));
+    $("trainsnote").replaceChildren(link);
+    return;
+  }
+  const now = Date.now();
+  $("trains").replaceChildren(...LINES.flatMap(l => {
+    const list = activeAlerts(feed, l.routes, now);
+    if (!list.length) return row(l.label, "NORMAL");
+    return list.slice(0, 2).flatMap((a, i) => row(i ? "" : l.label,
+      `${a.on}: ${a.type.toUpperCase()}${a.text ? " - " + a.text : ""}`, /no scheduled service/i.test(a.type) ? "dim" : "hot"));
+  }));
+  $("trainsnote").replaceChildren("AS OF " + fmt(new Date(when), { hour: "numeric", minute: "2-digit" }) + ". ", link);
+}
+
+// ---------------- NEWS ----------------
+function showNews(d) {
+  if (!d) {
+    $("news").replaceChildren(el("p", location.protocol === "file:" ? "HEADLINES APPEAR ONCE THE PAGE IS ON GITHUB" : "HEADLINES UNAVAILABLE", "dim"));
+    return;
+  }
+  $("news").replaceChildren(...d.news.flatMap(n => {
+    const ul = el("ul"); ul.lang = n.lang;
+    n.items.forEach(i => {
+      if (!/^https?:/.test(i.url)) return;
+      const li = el("li"), a = el("a", i.title); a.href = i.url; li.append(a); ul.append(li);
+    });
+    return [el("h3", n.name), n.items.length ? ul : el("p", "UNAVAILABLE", "dim")];
+  }));
+  const old = Date.now() - d.updated * 1000 > 12 * HOUR;
+  $("newsnote").textContent = "HEADLINES FROM " + fmt(new Date(d.updated * 1000), { weekday: "short", hour: "numeric", minute: "2-digit" }) + (old ? " - THE GITHUB JOB MAY HAVE STOPPED" : "");
+  $("newsnote").className = old ? "hot" : "dim";
+}
+
+async function loadTrainsAndNews() {
+  const saved = location.protocol === "file:" ? Promise.resolve(null) : getJSON("data.json").catch(() => null);
+  saved.then(showNews);
+  try { showTrains(await getJSON(MTA), Date.now()); }          // straight from the MTA if the browser allows it
+  catch {
+    const d = await saved;                                     // otherwise the copy the GitHub job saved
+    const fresh = d && d.alerts && Date.now() - d.updated * 1000 < OLD_TRAIN_MINUTES * 60e3;
+    showTrains(fresh ? d.alerts : null, d && d.updated * 1000);
+  }
+}
+
+// ---------------- RUN ----------------
+let last = 0;
+function refresh() { last = Date.now(); loadAlerts(); loadWeather(); loadTrainsAndNews(); }
+function tick() {
+  const n = new Date();
+  $("date").textContent = fmt(n, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  $("time").textContent = fmt(n, { hour: "numeric", minute: "2-digit" });
+  if (!document.hidden && Date.now() - last > REFRESH_MINUTES * 60e3) refresh();
+}
+document.addEventListener("visibilitychange", tick);
+tick(); setInterval(tick, 10000);
+</script>
+</body>
+</html>
