@@ -154,6 +154,15 @@ async function getJSON(url) {
 const API = "https://api.weather.gov/";
 
 // ---------------- WEATHER ----------------
+// Temperature range for a window of time, plus the lowest wind chill if it feels colder
+function feel(grid, start, end) {
+  const f = c => Math.round(c * 9 / 5 + 32);
+  const t = values(grid.temperature, start, end).map(f), chill = values(grid.windChill, start, end).map(f);
+  if (!t.length) return "TEMP: NO DATA";
+  const lo = Math.min(...t), hi = Math.max(...t);
+  return (lo === hi ? `${lo}F` : `${lo} TO ${hi}F`) +
+    (chill.length && Math.min(...chill) < lo ? `, WIND CHILL ${Math.min(...chill)}F` : "");
+}
 // Rain or snow in plain words for a window of time
 function wet(grid, start, end) {
   const chance = peak(values(grid.probabilityOfPrecipitation, start, end));
@@ -238,7 +247,8 @@ async function loadWeather() {
     const wd = harbor ? values(harbor.data.windDirection, from, c.end)[0] : null;
     const wind = ws == null ? "WIND: NO DATA" : `WIND ${wd != null ? compass(wd) + " " : ""}${knots(ws)} KT` + (gs != null ? `, GUSTS ${knots(gs)}` : "");
     const windy = knots(Math.max(ws || 0, gs || 0)) >= AMBER_GUST;
-    return row(fmt(c.start, { weekday: "short" }) + " " + c.label, r.text + " / " + wind, r.rough || windy ? "hot" : "");
+    return [...row(fmt(c.start, { weekday: "short" }) + " " + c.label, city ? feel(city.data, from, c.end) : "TEMP: NO DATA"),
+            ...row("", r.text + " / " + wind, r.rough || windy ? "hot" : "")];
   }));
   $("updated").textContent = "CHECKED " + fmt(now, { hour: "numeric", minute: "2-digit" }) + ". WEATHER: NOAA.";
 }
